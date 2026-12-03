@@ -14,8 +14,7 @@ FTP will maintain:
 - updates required by Token Standard V2 / CIP-112 as those changes become available in Canton tooling;
 - updates required by upstream x402 specification or facilitator interface changes;
 - updates to the Canton x402 payment scheme specification;
-- fixes for facilitator /verify
-
+- fixes for facilitator /verify;
 
 and keep builder-facing documentation current, including:
 
@@ -37,9 +36,10 @@ docker compose exec facilitator wget -qO- http://127.0.0.1:4022/ready
 docker compose exec facilitator wget -qO- http://127.0.0.1:4022/metrics
 ```
 
-- `/ready` returns 200 when every dependency answers, and 503 with the failing check named otherwise. Checks: `token` (ledger auth), `participant`, `secondary_participant` (only when a second participant is configured) and `scan`.
+- `/ready` returns 200 when every dependency answers, and 503 with the failing check named otherwise. Checks: `token` (ledger auth), `participant`, `secondary_participant` (only when a second participant is configured), `scan`, `topology_reader` (only when a reader is configured) and `db` (only when Postgres is configured).
 - `/health` is a static liveness answer and `/supported` is static config. Neither proves that the participant or Scan is reachable.
-- `/metrics` is Prometheus. Useful series: `x402_facilitator_settle_total`, `x402_facilitator_settle_duration_seconds`, `x402_facilitator_breaker_open_total`, `x402_facilitator_inline_key_lookup_total` (payer key lookups; `unavailable` means the topology reader is down).
+- `/metrics` is Prometheus. Useful series: `x402_facilitator_settle_total`, `x402_facilitator_settle_duration_seconds`, `x402_facilitator_breaker_open_total`, `x402_facilitator_inline_key_lookup_total` (payer key lookups; `unavailable` means the topology reader is down, `no_key` means topology has no key for the payer, `stale` means no reader gave a usable answer and the keys from the payer's earlier payment were used).
+- `CANTON_X402_TOPOLOGY_READER_URL` takes a comma-separated list of readers in order of preference, with one shared token. When no reader answers, a payer verified within `CANTON_X402_TOPOLOGY_READER_STALE_HOURS` (default 168, 0 turns it off) keeps paying, and a first payment is refused.
 - The real gate after any change is one live paid request to a 402 resource you control. Confirm the settlement `updateId` on the ledger or Scan. A success response alone is not proof.
 
 ## 3. Upgrade and rollback
@@ -61,6 +61,7 @@ Notes:
 
 - Do not overwrite the host's `.env` or compose file with repository copies. Diff them. Host-only entries (for example Scan host mappings) are easy to lose and break every payment while `/health` stays green.
 - A variable in `.env` reaches the container only if the compose file passes it in `environment:`. `docker restart` does not reread env; recreate the container.
+- `CANTON_X402_SETTLE_ANSWERS` defaults to `spec`: a repeat of a settled payment is refused with its original `updateId`. `spec` needs `CANTON_X402_SETTLE_DISPATCH_MARK=enforce`, its default; with `off` or `observe` the facilitator refuses to start. Set `legacy` while any merchant runs `@ftptech/x402-canton-express` before 0.2.9 or `@ftptech/x402-canton-next` before 0.2.8.
 
 ## 4. Participant upgrade
 
@@ -70,7 +71,7 @@ A participant upgrade is the highest-risk change.
 2. Rehearse on a test network first. Avoid MainNet topology freeze and logical synchronizer upgrade windows.
 3. Upgrade the facilitator image first if the new participant needs it (see section 5).
 4. The Splice validator `start.sh` recreates its docker network and fails if containers from other compose projects are attached. Disconnect them first (for example a participant bridge or the topology reader), then reconnect and restart them after the upgrade.
-5. Check that the topology reader still returns payer keys. Without it every inline payment is refused as `invalid_exact_canton_signature_invalid`.
+5. Check that the topology reader still returns payer keys: `/ready` shows `topology_reader` as ok, and the `unavailable` and `stale` lookups stay flat. Payers seen before keep paying through a reader outage, so their payments do not prove the reader works. A new payer is refused as `invalid_exact_canton_signature_invalid` until the reader is back.
 6. Check package vetting (section 6).
 7. Run one live payment after each step.
 
@@ -93,4 +94,22 @@ The payment path uses no custom DAR. The duty is to keep third-party packages ve
 - The DA Registry Utility bundle, for CIP-56 registry tokens.
 - Token standard v1 and v2 interfaces.
 
-Compare vetted packages across participants before a cutover and after every DAR upload. Before a network package-set change, confirm the participant has every DAR it needs; a missing one can put the participant into a crash loop.
+Compare vetted packages across participants before a cutover and after every DAR upload. Before a network package-set change, confirm the participant has every DAR it needs; a missing one can put the participant into a crash loop. `canton-vetting-diff` from `@ftptech/canton-party-replication` compares the vetted packages of two participants, and `canton-upload-dars` uploads the missing DARs from a directory.
+
+## 7. Protocol version 37 on MainNet
+
+MainNet adopts protocol version 37 in a logical synchronizer upgrade on 2026-12-12 at 14:00 UTC. The topology is frozen for the 24 hours before it, from 2026-12-11 14:00 UTC. Payments go on during the freeze; at earlier upgrades, transactions paused for a few minutes at the switch. Dates: the Canton Foundation SV operations calendar (https://sv-cal.canton.foundation).
+
+- Run Splice 0.10.x (Canton 3.7) on every participant before the freeze.
+- During the freeze, topology changes wait: no new wallets (party allocation), no party moves (section 8), no package vetting.
+- Keep `CANTON_X402_ONBOARD_TOPOLOGY_PV` at 36, its default. Agent wallets check a new party's topology in the v30 format. A protocol version 37 synchronizer still accepts v30, while the participant's own choice there, v31, is refused by the wallet. The setting needs Canton 3.7.1 or later; `auto` omits it and lets the participant choose.
+- After the upgrade, check `/ready`, create a test wallet and run one live payment.
+
+## 8. Moving a party to another node
+
+`@ftptech/canton-party-replication` 1.1.0 moves an external party to a new participant by offline party replication. It needs Canton 3.7 or later, admin API v30 and Node 22 or 24. The party's owner checks and signs each step with `canton-agent-wallet rehost sign` (2.13.0 or later); the kit never sees a key. Steps, safety rules and rollback are in the package's `RUNBOOK.md`.
+
+- Vet every package the party's contracts use on the target first.
+- The target proposes the new hosting and waits until its node stores the proposal, then isolates.
+- The target is isolated, with its validator app stopped, before the source loads the owner's signed proposal. It stays isolated until the import succeeds. Back up its database right after isolating.
+- Import only with the sha256 the source sent in a separate message.
