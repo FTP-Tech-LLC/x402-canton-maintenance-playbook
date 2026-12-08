@@ -102,6 +102,12 @@ MainNet adopts protocol version 37 in a logical synchronizer upgrade on 2026-12-
 
 - Run Splice 0.10.x (Canton 3.7) on every participant before the freeze.
 - During the freeze, topology changes wait: no new wallets (party allocation), no party moves (section 8), no package vetting.
+- Set the freeze window in the facilitator's `.env` ahead of time and recreate the container:
+  ```bash
+  CANTON_X402_WALLET_ONBOARD_PAUSED_FROM=2026-12-11T14:00:00Z
+  CANTON_X402_WALLET_ONBOARD_PAUSED_UNTIL=2026-12-12T15:00:00Z
+  ```
+  Inside the window `onboard/finalize` answers `503 onboarding_paused` with `Retry-After`; the wallet keeps its key and finishes on its next command after the window. The window ends by itself; clear both values at the next deploy.
 - Keep `CANTON_X402_ONBOARD_TOPOLOGY_PV` at 36, its default. Agent wallets check a new party's topology in the v30 format. A protocol version 37 synchronizer still accepts v30, while the participant's own choice there, v31, is refused by the wallet. The setting needs Canton 3.7.1 or later; `auto` omits it and lets the participant choose.
 - After the upgrade, check `/ready`, create a test wallet and run one live payment.
 
@@ -113,3 +119,11 @@ MainNet adopts protocol version 37 in a logical synchronizer upgrade on 2026-12-
 - The target proposes the new hosting and waits until its node stores the proposal, then isolates.
 - The target is isolated, with its validator app stopped, before the source loads the owner's signed proposal. It stays isolated until the import succeeds. Back up its database right after isolating.
 - Import only with the sha256 the source sent in a separate message.
+
+## 9. Relay keys and submission budget
+
+A relay request whose `X-Agent-Key` is in `CANTON_X402_WALLET_TRUSTED_KEYS` (comma-separated, each at least 32 characters) skips the per-IP caps.
+
+- Give each caller its own key (`openssl rand -hex 32`), so one can be revoked alone: drop it from the list and recreate the container. The caller sets its new key as `CANTON_AGENT_API_KEY`.
+- Relay submissions share one ceiling a minute, `CANTON_X402_WALLET_SUBMIT_RATE_MAX_GLOBAL` (default 20). Callers without a key get three quarters of it, and one network a third of that: 5 a minute at the default. A caller whose wallets all submit from one server needs its own key: raise the ceiling, set `CANTON_X402_WALLET_SUBMIT_RATE_MAX_ANONYMOUS` (keep 15) so callers without a key do not grow with it, and cap each key with `CANTON_X402_WALLET_SUBMIT_RATE_MAX_PER_TRUSTED_KEY`.
+- Every relay submission spends the participant's traffic. Watch its traffic balance after raising the ceiling.
